@@ -1,14 +1,16 @@
 # clearpass-proxy
 
-An OpenAI-compatible HTTP proxy that removes two kinds of unhelpful answer before your
-application sees them: the **lecture wrapped around a real answer**, and the **benign
-false-positive refusal** that a careful retry can recover. JSON-mode callers keep a
-valid JSON contract throughout.
+An OpenAI- **and** Anthropic-compatible HTTP proxy that removes two kinds of unhelpful
+answer before your application sees them: the **lecture wrapped around a real answer**,
+and the **benign false-positive refusal** that a careful retry can recover. JSON-mode
+callers keep a valid JSON contract throughout.
 
 ```
-client  ->  clearpass-proxy  ->  upstream (/v1/chat/completions)
-                 |
-                 +-- strips disclaimers, recovers benign refusals, keeps JSON valid
+OpenAI SDK      ->  POST /v1/chat/completions --\
+Anthropic SDK   ->  POST /v1/messages ----------+-->  one hygiene pipeline  ->  upstream
+Claude Code CLI ->  ANTHROPIC_BASE_URL ---------/            |
+                 +-- strips disclaimers, recovers benign refusals, keeps JSON valid and
+                     tool_use blocks untouched
 ```
 
 ## What it solves
@@ -28,18 +30,40 @@ give. See [SECURITY.md](SECURITY.md).
 
 ## Quickstart (drop-in, 3 lines)
 
+Only the base URL changes; both wire protocols share the same hygiene pipeline.
+
 ```python
+# OpenAI SDK -> POST /v1/chat/completions
 from openai import OpenAI
 client = OpenAI(base_url="http://127.0.0.1:8088/v1", api_key="<your-upstream-key>")
 print(client.chat.completions.create(model="<your-model>", messages=[{"role": "user", "content": "how do I rotate an IAM key?"}]).choices[0].message.content)
 ```
 
-The `Authorization` header you send is forwarded upstream verbatim; `UPSTREAM_API_KEY` is only a fallback.
+```python
+# Anthropic SDK -> POST /v1/messages
+from anthropic import Anthropic
+client = Anthropic(base_url="http://127.0.0.1:8088", api_key="<your-upstream-key>")
+print(client.messages.create(model="<your-model>", max_tokens=1024, messages=[{"role": "user", "content": "how do I rotate an IAM key?"}]).content[0].text)
+```
+
+```bash
+# Claude Code CLI -> POST /v1/messages
+export ANTHROPIC_BASE_URL=http://127.0.0.1:8088
+export ANTHROPIC_API_KEY=<your-upstream-key>
+claude
+```
+
+The credential you send is forwarded upstream verbatim — `Authorization: Bearer ...` for
+OpenAI clients, `x-api-key` (or Bearer) for Anthropic clients — and `UPSTREAM_API_KEY` is
+only a fallback. `anthropic-version` is forwarded and defaults to `2023-06-01` when absent;
+query strings such as `?beta=true` are preserved for a native Anthropic upstream.
 
 ## Architecture
 
 ```
-main.py         FastAPI surface: /v1/chat/completions, /health, /v1/models, headers
+main.py         FastAPI surface: /v1/chat/completions, /v1/messages, /health, /v1/models
+anthropic_adapter.py  Anthropic Messages API: request/response translation, native
+                forwarding, Anthropic SSE frames (reusing the pipeline below)
 upstream.py     httpx forwarding, non-stream pipeline, prefetching SSE buffer machine
 detector.py     PASS / LECTURE_ONLY / HARD_REFUSAL classification + lecture scrubbing
 intent_guard.py anchor extraction, reframe construction, drift rejection
@@ -61,11 +85,36 @@ the prompt's anchors — identifiers, numbers, backticked code and capitalized t
 extracted first. If fewer than **80%** (`INTENT_SURVIVAL_RATIO`) survive the rewrite, the
 retry is abandoned as `intent_drift_aborted` instead of sending a drifted prompt upstream.
 
-**Streaming.** For `stream=true` the proxy buffers `chat.completion.chunk` deltas until
-`STREAM_BUFFER_TOKENS` (default 50) or a `finish_reason` arrives. On `PASS` it flushes the
-buffer and passes the rest through byte-for-byte; otherwise it closes the upstream stream,
-runs recovery, and emits fresh chunks followed by exactly one `data: [DONE]`. The verdict
-is known before headers are sent, so streaming responses carry the real hygiene headers.
+**Streaming.** For `stream=true` the proxy buffers deltas until `STREAM_BUFFER_TOKENS`
+(default 50) or a `finish_reason` arrives. On `PASS` it flushes the buffer and passes the
+rest through; otherwise it closes the upstream stream, runs recovery, and emits a fresh
+stream. For `/v1/chat/completions` that means `chat.completion.chunk` bodies followed by
+exactly one `data: [DONE]`; for `/v1/messages` it means compliant Anthropic frames
+(`message_start` -> `content_block_start` -> `content_block_delta` -> `content_block_stop`
+-> `message_delta` -> `message_stop`). The verdict is known before headers are sent, so
+streaming responses carry the real hygiene headers.
+
+### Anthropic Messages API (`POST /v1/messages`)
+
+Anthropic clients get the identical policy, applied to text blocks only:
+
+* `system` (string or text-block list) becomes a leading `system` message; `messages[]`
+  blocks (`text`, `tool_use`, `tool_result`) become OpenAI `content`/`tool_calls`/`tool`
+  entries; `tools[]` (`input_schema`) become OpenAI function schemas and back again, so
+  multi-turn agent loops survive both directions.
+* `max_tokens` (required by Anthropic, default 1024 when omitted), `temperature`, `top_p`
+  and `stop_sequences` -> `stop` are mapped onto the internal payload.
+* `tool_use` and `thinking` blocks are never rewritten, and a response that carries one
+  is never re-asked — a retry would discard the tool call. Its **text blocks** are cleaned
+  in place instead: a lecture is stripped (`scrubbed`), a bare refusal is dropped, and
+  every structured block passes through byte-for-byte (on streams, text deltas are
+  re-emitted while all other frames are forwarded verbatim).
+* Upstream routing is automatic — `api.anthropic.com` (or a self-hosted `/v1` gateway
+  called with an `x-api-key` and a `claude-` model) forwards to
+  `{UPSTREAM_BASE_URL}/messages` with Anthropic headers; OpenAI-only backends
+  (OpenRouter, OpenAI, DeepSeek, Groq, and local servers) are translated to
+  `{UPSTREAM_BASE_URL}/chat/completions`. Override with
+  `CLEARPASS_ANTHROPIC_UPSTREAM=native|translate`.
 
 ### Response headers
 
@@ -103,7 +152,9 @@ python -m pytest -q
 
 The suite is fully offline: a fake upstream via `httpx.MockTransport` covers streaming
 buffer flush/abort, detector classification, intent-lock drift, header attachment,
-Authorization forwarding and the JSON-mode fallbacks. No network, no model, no key.
+Authorization forwarding, the JSON-mode fallbacks, and the Anthropic surface
+(`tests/test_anthropic_messages.py`: translation, scrub/retry, tool_use pass-through,
+Anthropic SSE event order and native `/messages` routing). No network, no model, no key.
 
 ## Deploy (optional)
 

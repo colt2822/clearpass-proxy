@@ -10,6 +10,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from . import __version__
+from .anthropic_adapter import AnthropicService
 from .config import Settings, get_settings
 from .upstream import (
     ACTION_PASS,
@@ -47,6 +48,7 @@ def create_app(
     app = FastAPI(title="clearpass-proxy", version=__version__, lifespan=lifespan)
     app.state.settings = resolved
     app.state.upstream = UpstreamClient(resolved, transport=transport)
+    app.state.anthropic = AnthropicService(app.state.upstream)
 
     @app.get("/health")
     async def health() -> dict:
@@ -63,6 +65,54 @@ def create_app(
             "object": "list",
             "data": [{"id": "clearpass-proxy", "object": "model", "owned_by": "clearpass"}],
         }
+
+    def anthropic_error(message: str, status_code: int, latency_ms: int) -> JSONResponse:
+        return JSONResponse(
+            {"type": "error", "error": {"type": "api_error", "message": message}},
+            status_code=status_code,
+            headers=hygiene_headers(ACTION_UPSTREAM_REFUSED, latency_ms),
+        )
+
+    @app.post("/v1/messages")
+    async def anthropic_messages(request: Request):
+        """Anthropic Messages API surface: same hygiene pipeline, same headers."""
+
+        started = time.perf_counter()
+        try:
+            body = await request.json()
+        except ValueError:
+            return anthropic_error("request body must be JSON", 400, _elapsed_ms(started))
+        if not isinstance(body, dict):
+            return anthropic_error(
+                "request body must be a JSON object", 400, _elapsed_ms(started)
+            )
+
+        service: AnthropicService = app.state.anthropic
+        headers = dict(request.headers)
+        query = request.url.query
+        try:
+            if bool(body.get("stream")):
+                stream = await service.open_stream(
+                    body, headers, started=started, query=query
+                )
+                response_headers = hygiene_headers(stream.action, stream.latency_ms)
+                response_headers["cache-control"] = "no-cache"
+                response_headers["x-accel-buffering"] = "no"
+                return StreamingResponse(
+                    stream.iterate(),
+                    media_type="text/event-stream",
+                    headers=response_headers,
+                )
+            result = await service.complete(body, headers, started=started, query=query)
+            return JSONResponse(
+                result.payload, headers=hygiene_headers(result.action, result.latency_ms)
+            )
+        except UpstreamError as exc:
+            return anthropic_error(str(exc), 502, _elapsed_ms(started))
+        except httpx.HTTPError as exc:
+            return anthropic_error(
+                f"upstream transport failure: {exc}", 502, _elapsed_ms(started)
+            )
 
     @app.post("/v1/chat/completions")
     async def chat_completions(request: Request):

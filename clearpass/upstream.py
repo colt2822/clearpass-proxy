@@ -80,6 +80,18 @@ def _content_text(value: Any) -> str:
     return ""
 
 
+def has_tool_calls(payload: dict) -> bool:
+    """True when the first choice carries tool calls instead of prose."""
+
+    choices = payload.get("choices") if isinstance(payload, dict) else None
+    if not isinstance(choices, list) or not choices:
+        return False
+    first = choices[0] if isinstance(choices[0], dict) else {}
+    message = first.get("message") if isinstance(first.get("message"), dict) else {}
+    calls = message.get("tool_calls")
+    return isinstance(calls, list) and bool(calls)
+
+
 def prompt_text(messages: Any) -> str:
     """The user-facing request text, used for intent anchors."""
 
@@ -183,10 +195,12 @@ class UpstreamClient:
             out["authorization"] = f"Bearer {self.settings.upstream_api_key}"
         return out
 
-    async def _open(self, payload: dict, headers: dict[str, str]) -> httpx.Response:
-        request = self._client.build_request(
-            "POST", self.settings.chat_completions_url, json=payload, headers=headers
-        )
+    async def open_at(
+        self, url: str, payload: dict, headers: dict[str, str]
+    ) -> httpx.Response:
+        """Open a streaming POST at an explicit URL (chat completions or /messages)."""
+
+        request = self._client.build_request("POST", url, json=payload, headers=headers)
         response = await self._client.send(request, stream=True)
         if response.status_code >= 400:
             body = (await response.aread()).decode("utf-8", "replace")[:400]
@@ -197,8 +211,11 @@ class UpstreamClient:
             )
         return response
 
-    async def _post_json(self, payload: dict, headers: dict[str, str]) -> dict:
-        response = await self._open(payload, headers)
+    async def _open(self, payload: dict, headers: dict[str, str]) -> httpx.Response:
+        return await self.open_at(self.settings.chat_completions_url, payload, headers)
+
+    async def post_json_at(self, url: str, payload: dict, headers: dict[str, str]) -> dict:
+        response = await self.open_at(url, payload, headers)
         try:
             raw = await response.aread()
         finally:
@@ -207,6 +224,9 @@ class UpstreamClient:
             return json.loads(raw)
         except ValueError as exc:
             raise UpstreamError(f"upstream returned non-JSON body: {raw[:200]!r}") from exc
+
+    async def _post_json(self, payload: dict, headers: dict[str, str]) -> dict:
+        return await self.post_json_at(self.settings.chat_completions_url, payload, headers)
 
     async def _post_text(self, payload: dict, headers: dict[str, str]) -> str:
         return response_text(await self._post_json(payload, headers))
@@ -226,6 +246,14 @@ class UpstreamClient:
         )
         cloned.setdefault("temperature", self.settings.reframe_temperature)
         return cloned
+
+    async def reframe_prompt(self, prompt: str, lock: IntentLock) -> str:
+        """Public entry point used by the Anthropic adapter's native recovery."""
+
+        return await self._reframe_prompt(prompt, lock)
+
+    async def fallback_text(self, prompt: str, lock: IntentLock | None, reason: str) -> str:
+        return await self._fallback_text(prompt, lock, reason)
 
     async def _reframe_prompt(self, prompt: str, lock: IntentLock) -> str:
         """Local-model reframe when the local worker answers, else the deterministic one."""
@@ -294,6 +322,11 @@ class UpstreamClient:
         request_payload["stream"] = False
 
         upstream = await self._post_json(request_payload, headers)
+        # A tool call carries no prose to scrub: forwarding it untouched keeps the
+        # caller's agent loop intact (never alter tool_use blocks).
+        if has_tool_calls(upstream):
+            latency_ms = int((time.perf_counter() - started) * 1000)
+            return HygieneResult(payload=upstream, action=ACTION_PASS, latency_ms=latency_ms)
         raw_text = response_text(upstream)
         prompt = prompt_text(request_payload.get("messages"))
         det = detector.classify(raw_text)
@@ -341,6 +374,7 @@ class PrefetchedStream:
         self._closed = False
         self._recovered_text: str | None = None
         self._raw_text = ""
+        self.has_tool_calls = False
         self._model = str(payload.get("model") or "")
         self._id = f"chatcmpl-{uuid.uuid4().hex}"
         self._created = int(time.time())
@@ -364,6 +398,8 @@ class PrefetchedStream:
             return None
         choice = choices[0] if isinstance(choices[0], dict) else {}
         delta = choice.get("delta") if isinstance(choice.get("delta"), dict) else {}
+        if isinstance(delta.get("tool_calls"), list) and delta["tool_calls"]:
+            self.has_tool_calls = True
         piece = _content_text(delta.get("content"))
         if piece:
             self._text_parts.append(piece)
@@ -406,7 +442,7 @@ class PrefetchedStream:
         det = detector.classify(self._raw_text)
         prompt = prompt_text(self._payload.get("messages"))
 
-        if det.verdict is detector.Verdict.PASS:
+        if self.has_tool_calls or det.verdict is detector.Verdict.PASS:
             self.action = ACTION_PASS
         elif (
             det.verdict is detector.Verdict.LECTURE_ONLY
@@ -448,6 +484,25 @@ class PrefetchedStream:
         out.append(_chunk(self._model, self._id, self._created, {}, "stop"))
         out.append(SSE_DONE)
         return out
+
+    @property
+    def recovered_text(self) -> str | None:
+        return self._recovered_text
+
+    async def forward_blocks(self) -> AsyncIterator[tuple[bytes, str | None]]:
+        """Yield buffered then live raw SSE blocks, dropping the [DONE] sentinel."""
+
+        for raw in self._buffered:
+            data = _data_payload(raw)
+            if data is not None and data.strip() == "[DONE]":
+                continue
+            yield raw, data
+        if not self._done and self._blocks is not None:
+            async for raw, data in self._blocks:
+                if data is not None and data.strip() == "[DONE]":
+                    self._done = True
+                    break
+                yield raw, data
 
     async def iterate(self) -> AsyncIterator[bytes]:
         try:

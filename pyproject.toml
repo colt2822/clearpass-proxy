@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "clearpass-proxy"
-version = "0.2.0"
-description = "OpenAI-compatible output-hygiene proxy: strips unsolicited filler and recovers benign false-positive refusals."
+version = "0.3.0"
+description = "OpenAI- and Anthropic-compatible output-hygiene proxy: strips unsolicited filler and recovers benign false-positive refusals."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"

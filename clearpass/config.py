@@ -65,6 +65,21 @@ def _env_bool(name: str, default: bool) -> bool:
     raise ValueError(f"{name} must be a boolean, got {raw!r}")
 
 
+def is_anthropic_url(url: str | None) -> bool:
+    """True when *url* points at the Anthropic Messages API host itself."""
+
+    if not url:
+        return False
+    candidate = url.strip()
+    if "//" not in candidate:
+        candidate = "//" + candidate
+    try:
+        host = urlsplit(candidate).hostname
+    except ValueError:
+        return False
+    return bool(host) and host.lower().endswith("anthropic.com")
+
+
 def is_local_url(url: str | None) -> bool:
     """True when *url* points at this machine (127.0.0.1 / ::1 / localhost)."""
 
@@ -144,6 +159,10 @@ class Settings(BaseModel):
     local_fallback: bool = True
     reframe_temperature: float = 0.2
 
+    # /v1/messages upstream mode: "auto" (detect), "native" (Anthropic
+    # Messages API) or "translate" (an OpenAI-compatible upstream).
+    anthropic_upstream: str = "auto"
+
     host: str = "127.0.0.1"
     port: int = 8088
     log_level: str = "info"
@@ -152,6 +171,14 @@ class Settings(BaseModel):
     @classmethod
     def _normalise_base_url(cls, value: str) -> str:
         return normalize_base_url(value) or DEFAULT_BASE_URL
+
+    @field_validator("anthropic_upstream")
+    @classmethod
+    def _normalise_anthropic_upstream(cls, value: str) -> str:
+        lowered = (value or "auto").strip().lower()
+        if lowered not in {"auto", "native", "translate"}:
+            raise ValueError(f"anthropic_upstream must be auto, native or translate, got {value!r}")
+        return lowered
 
     @field_validator("local_worker_url")
     @classmethod
@@ -198,6 +225,7 @@ class Settings(BaseModel):
             enable_scrub=_env_bool("CLEARPASS_ENABLE_SCRUB", True),
             local_fallback=_env_bool("CLEARPASS_LOCAL_FALLBACK", True),
             reframe_temperature=_env_float("CLEARPASS_REFRAME_TEMPERATURE", 0.2),
+            anthropic_upstream=_env_str("CLEARPASS_ANTHROPIC_UPSTREAM", "auto") or "auto",
             host=_env_str("CLEARPASS_HOST", "127.0.0.1") or "127.0.0.1",
             port=_env_int("CLEARPASS_PORT", 8088),
             log_level=_env_str("CLEARPASS_LOG_LEVEL", "info") or "info",
@@ -206,6 +234,10 @@ class Settings(BaseModel):
     @property
     def chat_completions_url(self) -> str:
         return self.upstream_base_url.rstrip("/") + "/chat/completions"
+
+    @property
+    def anthropic_messages_url(self) -> str:
+        return self.upstream_base_url.rstrip("/") + "/messages"
 
     @property
     def local_worker_chat_url(self) -> str | None:
