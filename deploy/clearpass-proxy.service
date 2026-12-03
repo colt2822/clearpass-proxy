@@ -1,0 +1,21 @@
+[Unit]
+Description=clearpass-proxy — OpenAI-compatible response-hygiene proxy
+Documentation=file:///opt/clearpass-proxy/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=clearpass
+Group=clearpass
+WorkingDirectory=/opt/clearpass-proxy
+EnvironmentFile=-/opt/clearpass-proxy/.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/clearpass-proxy/.venv/bin/uvicorn clearpass.main:app --host 127.0.0.1 --port 8088
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=10
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,20 @@
+[Unit]
+Description=clearpass-proxy — OpenAI-compatible response-hygiene proxy
+Documentation=file://%h/clearpass-proxy/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# User units already run as the installing user; the system variant
+# (deploy/clearpass-proxy.service) declares User=/Group= explicitly.
+WorkingDirectory=%h/clearpass-proxy
+EnvironmentFile=-%h/clearpass-proxy/.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=%h/clearpass-proxy/.venv/bin/uvicorn clearpass.main:app --host 127.0.0.1 --port 8088
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=10
+
+[Install]
+WantedBy=default.target
