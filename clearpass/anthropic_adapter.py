@@ -130,6 +130,10 @@ def resolve_route(settings: Settings, body: dict, headers: Mapping[str, str]) ->
     return ROUTE_TRANSLATE
 
 
+OAUTH_BETA = "oauth-2025-04-20"
+PASSTHROUGH_NATIVE_HEADERS = ("anthropic-dangerous-direct-browser-access", "user-agent")
+
+
 def upstream_headers(
     route: str, settings: Settings, headers: Mapping[str, str], *, stream: bool = False
 ) -> dict[str, str]:
@@ -141,12 +145,29 @@ def upstream_headers(
         out["anthropic-version"] = (
             _header(headers, "anthropic-version") or DEFAULT_ANTHROPIC_VERSION
         )
+        api_key = _header(headers, "x-api-key")
+        authorization = _header(headers, "authorization")
         beta = _header(headers, "anthropic-beta")
+        if api_key:
+            out["x-api-key"] = api_key
+        elif authorization:
+            # Subscription OAuth (Claude Code Pro/Max): forward the bearer token
+            # untouched and never add a fallback x-api-key.
+            out["authorization"] = authorization
+            tokens = [t.strip() for t in (beta or "").split(",") if t.strip()]
+            if OAUTH_BETA not in tokens:
+                tokens.append(OAUTH_BETA)
+            beta = ",".join(tokens)
+        else:
+            key = upstream_key(settings, headers)
+            if key:
+                out["x-api-key"] = key
         if beta:
             out["anthropic-beta"] = beta
-        key = upstream_key(settings, headers)
-        if key:
-            out["x-api-key"] = key
+        for name in PASSTHROUGH_NATIVE_HEADERS:
+            value = _header(headers, name)
+            if value:
+                out[name] = value
         return out
     authorization = _header(headers, "authorization")
     if authorization:

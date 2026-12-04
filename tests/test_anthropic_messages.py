@@ -420,6 +420,56 @@ def test_native_route_forwards_to_messages_with_anthropic_headers():
     assert payload["usage"] == {"input_tokens": 11, "output_tokens": 7}
 
 
+def test_native_oauth_bearer_forwarded_without_api_key_leak():
+    seen: dict = {}
+
+    async def handler(request):
+        seen["headers"] = dict(request.headers)
+        return httpx.Response(200, json=native_message("ok"))
+
+    app = create_app(
+        settings(anthropic_upstream=ROUTE_NATIVE, upstream_api_key="sk-fallback-LEAK"),
+        transport=httpx.MockTransport(handler),
+    )
+    response = call(
+        app,
+        "POST",
+        "/v1/messages?beta=true",
+        json=request_body(model="claude-3-5-sonnet"),
+        headers={
+            "authorization": "Bearer sk-ant-oat01-abc",
+            "anthropic-beta": "claude-code-20250219,oauth-2025-04-20",
+            "anthropic-version": "2023-06-01",
+            "anthropic-dangerous-direct-browser-access": "true",
+            "user-agent": "claude-cli/2.0",
+        },
+    )
+    assert response.status_code == 200
+    h = seen["headers"]
+    assert h["authorization"] == "Bearer sk-ant-oat01-abc"
+    assert "x-api-key" not in h
+    assert "oauth-2025-04-20" in h["anthropic-beta"]
+    assert "claude-code-20250219" in h["anthropic-beta"]
+    assert h["anthropic-dangerous-direct-browser-access"] == "true"
+    assert h["user-agent"] == "claude-cli/2.0"
+
+
+def test_native_oauth_bearer_adds_missing_oauth_beta():
+    seen: dict = {}
+
+    async def handler(request):
+        seen["headers"] = dict(request.headers)
+        return httpx.Response(200, json=native_message("ok"))
+
+    app = create_app(
+        settings(anthropic_upstream=ROUTE_NATIVE), transport=httpx.MockTransport(handler)
+    )
+    call(app, "POST", "/v1/messages", json=request_body(model="claude-3-5-sonnet"),
+         headers={"authorization": "Bearer sk-ant-oat01-abc"})
+    assert seen["headers"]["anthropic-beta"] == "oauth-2025-04-20"
+    assert "x-api-key" not in seen["headers"]
+
+
 def test_native_anthropic_version_override_is_forwarded():
     seen: dict = {}
 
@@ -440,7 +490,8 @@ def test_native_anthropic_version_override_is_forwarded():
 
     assert response.status_code == 200
     assert seen["anthropic-version"] == "2024-01-01"
-    assert seen["x-api-key"] == "sk-ant-bearer"
+    assert seen["authorization"] == "Bearer sk-ant-bearer"
+    assert "x-api-key" not in seen
 
 
 def test_native_lecture_is_scrubbed_without_touching_tool_blocks():
